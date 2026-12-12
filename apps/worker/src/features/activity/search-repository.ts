@@ -1,0 +1,88 @@
+import { createDrizzle, isNotSupersededInvestmentTransaction } from "../../db";
+import { and, sql } from "drizzle-orm";
+
+export const DAY_BATCH_SIZE = 32;
+
+export interface ActivitySearchInput {
+  q: string;
+  from?: string;
+  to?: string;
+  source?: "all" | "bank" | "card" | "invoice" | "manual";
+  flow?: "all" | "income" | "expense";
+  category?: string;
+  /** 依顯示的分類名稱篩選；MCP 使用，AI 助理看到的是名稱而非分類 ID。 */
+  categoryLabel?: string;
+}
+
+/** Read bounded candidate days; full same-day context preserves invoice matching. */
+export async function findActivitySearchDays(
+  db: D1Database,
+  input: ActivitySearchInput,
+  matchingAccountIds: string[] = [],
+  beforeDay?: string,
+  inclusive = false,
+) {
+  // q 為空字串時 instr 恆為真，所有日期都是候選日，由日期範圍與分頁限制讀取量。
+  const q = input.q.toLowerCase();
+  const dayFilter = and(
+    sql`day != ''`,
+    input.from ? sql`day >= ${input.from}` : undefined,
+    input.to ? sql`day <= ${input.to}` : undefined,
+    beforeDay
+      ? inclusive
+        ? sql`day <= ${beforeDay}`
+        : sql`day < ${beforeDay}`
+      : undefined,
+  );
+  const matchingIds = JSON.stringify(matchingAccountIds);
+
+  // 先依交易日索引取最新的一批相異日期，多取一天判斷是否還有下一批。
+  // 更早的銀行日期不可能進入合併後的前幾天。跨日配對仍以交易日篩選。
+  const rows = await createDrizzle(db).all<{ day: string }>(sql`
+    WITH matching_invoices AS (
+      SELECT id, invoice_date FROM invoices
+      WHERE instr(lower(COALESCE(seller_name, '') || ' ' || COALESCE(invoice_number, '') || ' 電子發票'), ${q}) > 0
+        OR id IN (SELECT invoice_id FROM invoice_line_items WHERE ${q} <> '' AND instr(lower(description), ${q}) > 0)
+    ), bank_days AS (
+      SELECT DISTINCT CASE WHEN length(txn.authorized_at) > 10
+        THEN COALESCE(date(txn.authorized_at, '+8 hours'), substr(txn.authorized_at, 1, 10))
+        ELSE substr(COALESCE(txn.authorized_at, txn.posted_date), 1, 10) END AS day
+      FROM bank_transactions txn
+      JOIN bank_accounts account ON account.id = txn.account_id
+      LEFT JOIN bank_transaction_preferences preference ON preference.transaction_id = txn.id
+      WHERE ${dayFilter} AND account.canonical_account_id IS NULL AND (txn.status <> 'pending' OR txn.matched_transaction_id IS NULL) AND (
+        EXISTS (SELECT 1 FROM classification_categories WHERE instr(lower(label), ${q}) > 0)
+        OR instr(lower(COALESCE(txn.description, '') || ' ' || COALESCE(txn.counterparty, '') || ' ' ||
+          COALESCE(account.institution_name, '') || ' ' || COALESCE(account.account_name, '') || ' ' ||
+          COALESCE(account.account_last4, '') || ' ' || COALESCE(preference.note, '') || ' 銀行 信用卡'), ${q}) > 0
+        OR account.id IN (SELECT value FROM json_each(${matchingIds}))
+      )
+      ORDER BY day DESC LIMIT ${DAY_BATCH_SIZE + 1}
+    ), candidates AS (
+      SELECT day FROM bank_days
+      UNION ALL
+      SELECT CASE WHEN length(invoice_date) > 10
+        THEN COALESCE(date(invoice_date, '+8 hours'), substr(invoice_date, 1, 10))
+        ELSE invoice_date END AS day
+      FROM matching_invoices
+      UNION ALL
+      -- 跨日手動配對的活動在交易日期，命中發票時一併回傳該交易日期。
+      SELECT CASE WHEN length(txn.authorized_at) > 10
+        THEN COALESCE(date(txn.authorized_at, '+8 hours'), substr(txn.authorized_at, 1, 10))
+        ELSE substr(COALESCE(txn.authorized_at, txn.posted_date), 1, 10) END AS day
+      FROM matching_invoices
+      JOIN invoice_transaction_preferences link
+        ON link.invoice_id = matching_invoices.id AND link.decision = 'linked'
+      JOIN bank_transactions txn ON txn.id = link.transaction_id
+      UNION ALL
+      SELECT substr(effective_date, 1, 10) AS day FROM investment_transactions
+      WHERE instr(lower(COALESCE(name, '') || ' ' || COALESCE(symbol, '') || ' ' ||
+        COALESCE(transaction_name, '') || ' ' || COALESCE(transaction_code, '') || ' 投資'), ${q}) > 0
+        AND ${isNotSupersededInvestmentTransaction()}
+    )
+    SELECT DISTINCT day FROM candidates
+    WHERE ${dayFilter}
+    ORDER BY day DESC LIMIT ${DAY_BATCH_SIZE + 1}
+  `);
+  return rows.map((row) => row.day);
+}
